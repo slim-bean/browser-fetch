@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"compress/gzip"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +16,13 @@ import (
 // getters. Both text escaping and delimited protobuf must retain label values,
 // histogram counts/sums and fresh gauge callbacks on successive scrapes.
 func TestMetricsExpositionRoundTrip(t *testing.T) {
-	for _, format := range []struct{ name, accept string }{
-		{"text", "text/plain; version=0.0.4"},
-		{"protobuf", "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited"},
+	const protobuf = "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited"
+	for _, format := range []struct{ name, accept, mediaType, encoding string }{
+		{"text", "text/plain; version=0.0.4", "text/plain", ""},
+		{"protobuf", protobuf, "application/vnd.google.protobuf", ""},
+		{"weighted-text-gzip", protobuf + "; q=0.2, text/plain; version=0.0.4; q=0.9", "text/plain", "gzip"},
+		{"weighted-protobuf-gzip", "text/plain; version=0.0.4; q=0.2, " + protobuf + "; q=0.9", "application/vnd.google.protobuf", "gzip"},
+		{"unknown-format-fallback", "application/not-a-metrics-format", "text/plain", ""},
 	} {
 		t.Run(format.name, func(t *testing.T) {
 			busy := 2.0
@@ -33,6 +38,7 @@ func TestMetricsExpositionRoundTrip(t *testing.T) {
 				t.Helper()
 				req := httptest.NewRequest("GET", "/metrics", nil)
 				req.Header.Set("Accept", format.accept)
+				req.Header.Set("Accept-Encoding", format.encoding)
 				res := httptest.NewRecorder()
 				handler.ServeHTTP(res, req)
 				if res.Code != 200 {
@@ -40,10 +46,22 @@ func TestMetricsExpositionRoundTrip(t *testing.T) {
 				}
 				response := res.Result()
 				defer response.Body.Close()
-				if !strings.Contains(response.Header.Get("Content-Type"), strings.Split(format.accept, ";")[0]) {
+				if !strings.HasPrefix(response.Header.Get("Content-Type"), format.mediaType+";") {
 					t.Fatalf("wrong negotiated format: %s", response.Header.Get("Content-Type"))
 				}
-				decoder := expfmt.NewDecoder(response.Body, expfmt.ResponseFormat(response.Header))
+				if got := response.Header.Get("Content-Encoding"); got != format.encoding {
+					t.Fatalf("wrong content encoding: got %q want %q", got, format.encoding)
+				}
+				var body io.Reader = response.Body
+				if format.encoding == "gzip" {
+					compressed, err := gzip.NewReader(response.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer compressed.Close()
+					body = compressed
+				}
+				decoder := expfmt.NewDecoder(body, expfmt.ResponseFormat(response.Header))
 				families := map[string]*dto.MetricFamily{}
 				for {
 					family := new(dto.MetricFamily)
